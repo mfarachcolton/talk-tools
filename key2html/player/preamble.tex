@@ -1,0 +1,10 @@
+% Preamble for every equation on the slides. STIX Two is the font Keynote's own equations
+% resemble; \text{...} is set in the slides' bold sans, as Keynote does.
+\documentclass{article}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{stix2}
+\usepackage[active,tightpage]{preview}
+\setlength\PreviewBorder{0pt}
+% The slides scale math by 1.2 (theme.css, .tex), so text inside math is set at 10/1.2 pt to match the words around it.
+\renewcommand{\text}[1]{\mbox{\fontsize{8.333}{10}\fontfamily{qhv}\fontseries{b}\selectfont #1}}

@@ -1,0 +1,55 @@
+/* NYU theme. Every position is px on the 1920 x 1080 stage, equal to Keynote points.
+   Written by key2html from the Keynote deck; safe to edit by hand afterwards. */
+:root { --purple: #57068C; --purple-text: #632599; --aside: #008AC7; --grey: #9E9E9E; }
+.slide { font-family: "@FONT@", "Helvetica Neue", Helvetica, Arial, sans-serif; font-weight: @WEIGHT@; font-style: @FSTYLE@; color: #000; line-height: @LH@; }
+.slide p { margin: 0; white-space: pre; }
+
+/* layouts: each <template> holds the theme's own objects for that kind of slide */
+.bg { left: 0; top: 0; width: 1920px; height: 1080px; background: #fff; }
+
+/* the slide's title; long titles carry their own smaller font-size and top */
+.title { left: @TITLE_X@; width: @TITLE_W@; top: @TITLE_TOP@; font-size: @TITLE_SIZE@; font-weight: inherit; color: @TITLE_COLOR@; text-align: @TITLE_ALIGN@; @TITLE_FACE@ white-space: pre; }
+
+/* the slide's body: one <p> per line. l1 = a statement, l2 = a bulleted point under it (l2 cont = its continuation line), big = a centred statement */
+.body { left: @BODY_X@; width: @BODY_W@; --k: 1; }
+.body > p, .t > p, .r > p { position: relative; }
+.bul { position: absolute; width: 0.229em; height: 0.229em; border-radius: 50%; background: currentColor; }   /* a bullet on a line that has no class of its own */                       /* --k: Keynote shrank this body to fit by that factor */
+.l1 { font-size: calc(52px * var(--k)); }
+.l2 { font-size: calc(48px * var(--k)); color: var(--purple); padding-left: calc(@L2_INDENT@ * var(--k)); position: relative; }
+.l2::before { content: ""; position: absolute; left: @BUL_X@em; top: @BUL_Y@em; width: @BUL_D@em; height: @BUL_D@em; border-radius: 50%; background: currentColor; }
+.l2.cont::before { content: none; }
+.big { font-size: calc(72px * var(--k)); text-align: center; }
+/* the space Keynote leaves between consecutive body lines */
+@RHYTHM@
+
+/* a text box: left, top and width are those of its lines in Keynote */
+.t { text-align: center; white-space: pre; }
+.t.l { text-align: left; }
+.t.rt { text-align: right; }
+.c { display: flex; align-items: center; justify-content: center; }      /* one line, centred in its box (rotated labels) */
+.aside { font-family: "Lemma Hand"; line-height: 1.245; color: var(--aside); }   /* informal, handwritten */
+.sans { font-family: "Deck Sans", "Helvetica Neue", Helvetica, Arial, sans-serif; }
+.tex { font-size: 1.23em; }                                                /* Keynote draws math 1.23 times the size it stores (measured on its own slide images) */
+.emoji { height: 0.94em; width: 0.94em; vertical-align: -0.105em; }          /* emoji are pictures, so they look the same on every system */
+.lbl { display: inline-block; white-space: pre; text-align: left; }           /* a list's mark (a character or a number) in front of its line */
+.bulimg { vertical-align: 0.08em; }                                        /* a picture used as a list mark */
+.tri.r { width: 0.24em; height: 0.3em; clip-path: polygon(0 0, 100% 50%, 0 100%); vertical-align: 0.2em; }
+.tri { display: inline-block; width: 0.8em; height: 0.62em; background: currentColor; clip-path: polygon(0 0, 100% 0, 50% 100%); vertical-align: 0.03em; }
+
+/* shapes */
+.r { text-align: center; white-space: pre; }                               /* a rectangle, possibly holding text */
+.r.l { text-align: left; }
+.ln { overflow: visible; }                                                 /* a straight line */
+/* a table: a real one. Each kN below is one look of cell (fill, lines, type) found in the deck; a cell can also carry its own style */
+.tb { border-collapse: collapse; border-spacing: 0; table-layout: fixed; }
+.tb td { padding: 4px; border: 0 none; overflow: hidden; vertical-align: middle; line-height: 1.192; }
+@CELLS@
+.pic { overflow: hidden; }                                                 /* Keynote's own drawing of an object that could not be converted: a window onto a page it printed */
+.pic > img { position: absolute; width: 1920px; height: 1080px; max-width: none; }
+.sh { overflow: visible; }
+.crop { overflow: hidden; }                                                /* a cropped picture: the window is the crop, the <img> inside is the whole picture */
+.crop > img { position: absolute; max-width: none; }                                                 /* any other outline, drawn as Keynote has it */
+
+/* the slide's conclusion */
+.box { height: 104px; border-radius: 40px; background: var(--purple); color: #fff; font-size: 52px; padding-top: @BOX_PAD@;
+       text-align: center; white-space: pre; box-shadow: 4.2px 4.2px 18px rgba(0, 0, 0, .35); }

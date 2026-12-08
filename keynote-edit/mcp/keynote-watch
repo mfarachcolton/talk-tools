@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""keynote-watch: is there a newer Keynote, and did an update change Keynote's MCP server?
+
+  keynote-watch run [--store]     the scheduled check (see below); --store forces the App Store lookup
+  keynote-watch status            what is recorded: installed, App Store, baseline, anything pending
+  keynote-watch baseline          snapshot the MCP of the installed Keynote and make it the baseline
+  keynote-watch done OUTCOME [--report PATH]
+                                  the analysis of the pending update is finished: its snapshot becomes
+                                  the baseline. OUTCOME is one of: significant, minor, none
+  keynote-watch diff              print the diff between the baseline and the pending snapshot again
+  keynote-watch rumors-done       the weekly web search for rumors of a new Keynote MCP was done
+
+`run` does, in order:
+  1. Reads the installed Keynote Creator Studio (bundle id com.apple.Keynote): version and build.
+  2. Once a week asks the App Store (public lookup, bundle id only) for the current version.
+     Newer than installed -> adds one "Update Keynote to X" reminder (once per version).
+     Installed has caught up -> completes that reminder if it is still open.
+  3. Installed build differs from the baseline build -> the user updated. Snapshots the new MCP
+     (server info, instructions, tools, function listing) and diffs it against the baseline.
+       Keynote not running, or the consent prompt unanswered -> stays pending, tried again next run.
+       No difference and the release notes say nothing about it -> the baseline moves on, nothing to do.
+       Any difference -> ACTION: analyse (the scheduled task's instructions say what that means).
+  4. Once a week (with the App Store lookup, and on the very first run) prints `RUMORS: due`: the
+     scheduled task then searches the web for rumors of an updated Keynote MCP and runs `rumors-done`.
+The last line printed is always `ACTION: none|pending|analyse`.
+
+State: ~/.claude/keynote-edit/keynote-watch/ (state.json, snapshots/<version>-<build>/, reports/).
+It connects to Keynote as "Claude keynote-edit", the same client name as km, so Keynote's once-a-day
+consent prompt is the same one. It never launches or quits Keynote and never touches a deck.
+"""
+import datetime as dt, difflib, hashlib, json, os, plistlib, re, subprocess, sys, urllib.request, urllib.error
+
+BUNDLE = "com.apple.Keynote"
+DEFAULT_APP = "/Applications/Keynote Creator Studio.app"
+STATE_DIR = os.environ.get("KEYNOTE_WATCH_DIR") or os.path.expanduser("~/.claude/keynote-edit/keynote-watch")
+STATE = os.path.join(STATE_DIR, "state.json")
+SNAPS = os.path.join(STATE_DIR, "snapshots")
+REM = os.environ.get("KEYNOTE_WATCH_REM") or os.path.expanduser("~/.claude/skills/reminders/rem")
+STORE_URL = "https://itunes.apple.com/lookup?bundleId=%s&country=us&entity=macSoftware" % BUNDLE
+STORE_EVERY_DAYS = 7
+MCP_WORDS = re.compile(r"\bMCP\b|model context protocol|external (assistant|agent)|\bagents?\b|assistants? (can|to) connect", re.I)
+
+def today(): return dt.date.today().isoformat()
+
+def load():
+    try:
+        with open(STATE) as f: return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+def save(s):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f: json.dump(s, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, STATE)
+
+def vkey(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v or "0"))
+
+# ---------- installed app ----------
+
+def app_path():
+    if os.path.exists(os.path.join(DEFAULT_APP, "Contents/Info.plist")): return DEFAULT_APP
+    try:
+        out = subprocess.run(["mdfind", "kMDItemCFBundleIdentifier == '%s'" % BUNDLE],
+                             capture_output=True, text=True, timeout=30).stdout.split("\n")
+    except (OSError, subprocess.TimeoutExpired):
+        out = []
+    for p in out:
+        if p.startswith("/Applications/") and p.endswith(".app"): return p
+    return None
+
+def installed():
+    p = app_path()
+    if not p: return None
+    with open(os.path.join(p, "Contents/Info.plist"), "rb") as f: info = plistlib.load(f)
+    return {"path": p, "version": info.get("CFBundleShortVersionString"), "build": info.get("CFBundleVersion")}
+
+# ---------- App Store ----------
+
+def store_lookup():
+    req = urllib.request.Request(STORE_URL, headers={"User-Agent": "keynote-watch"})
+    with urllib.request.urlopen(req, timeout=30) as r: d = json.load(r)
+    rs = [x for x in d.get("results", []) if x.get("bundleId") == BUNDLE]
+    if not rs: raise RuntimeError("the App Store lookup returned no entry for %s" % BUNDLE)
+    x = rs[0]
+    return {"checked": today(), "version": x.get("version"), "released": x.get("currentVersionReleaseDate"),
+            "notes": x.get("releaseNotes") or "", "url": x.get("trackViewUrl")}
+
+def rumors_due(s, looked_up):
+    c = s.get("rumors_checked")
+    if not c: return True
+    if c == today(): return False
+    return looked_up or (dt.date.today() - dt.date.fromisoformat(c)).days >= STORE_EVERY_DAYS
+
+def store_due(s):
+    c = (s.get("store") or {}).get("checked")
+    if not c: return True
+    return (dt.date.today() - dt.date.fromisoformat(c)).days >= STORE_EVERY_DAYS
+
+# ---------- reminders ----------
+
+def rem(*args):
+    try:
+        r = subprocess.run([REM, *args], capture_output=True, text=True, timeout=60)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, "rem: %s" % e
+
+def open_update_reminder():
+    code, out = rem("show", "--match", "Update Keynote")
+    return code == 0 and not out.startswith("0 open")
+
+# ---------- MCP snapshot ----------
+
+def mcp_url():
+    u = os.environ.get("KEYNOTE_MCP_URL")
+    if u: return u
+    try:
+        with open(os.path.expanduser("~/.claude/keynote-edit/mcp-url")) as f:
+            u = f.readline().strip()
+            if u: return u
+    except OSError:
+        pass
+    return "http://127.0.0.1:8866/mcp"
+
+class Client:
+    def __init__(self, timeout):
+        self.sid = None; self.n = 0; self.url = mcp_url(); self.timeout = timeout
+        r = self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                    "clientInfo": {"name": "Claude keynote-edit", "version": "1"}})
+        self.init = r.get("result", {})
+        self.rpc("notifications/initialized", None, notify=True)
+    def rpc(self, method, params, notify=False):
+        self.n += 1
+        body = {"jsonrpc": "2.0", "method": method}
+        if params is not None: body["params"] = params
+        if not notify: body["id"] = self.n
+        req = urllib.request.Request(self.url, data=json.dumps(body).encode(), headers={
+            "Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+        if self.sid: req.add_header("Mcp-Session-Id", self.sid)
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            if not self.sid: self.sid = resp.headers.get("Mcp-Session-Id")
+            raw = resp.read().decode()
+        if notify or not raw.strip(): return {}
+        if raw.lstrip().startswith(("event:", "data:")):
+            raw = "\n".join(l[5:].strip() for l in raw.splitlines() if l.startswith("data:"))
+        return json.loads(raw)
+    def tools(self):
+        out, cursor = [], None
+        while True:
+            r = self.rpc("tools/list", {"cursor": cursor} if cursor else {})
+            if "error" in r: raise RuntimeError(json.dumps(r["error"]))
+            out += r["result"].get("tools", [])
+            cursor = r["result"].get("nextCursor")
+            if not cursor: return out
+    def call(self, name, args=None):
+        r = self.rpc("tools/call", {"name": name, "arguments": args or {}})
+        if "error" in r: raise RuntimeError(json.dumps(r["error"]))
+        res = r.get("result", {})
+        text = "\n".join(c["text"] for c in res.get("content", []) if c.get("type") == "text" and c.get("text"))
+        if res.get("isError"): raise RuntimeError(text or "error")
+        return text
+
+def snapshot(inst, timeout=25):
+    """Returns (dirname, None) or (None, reason)."""
+    try:
+        c = Client(timeout)
+        tools = c.tools()
+        functions = c.call("list_functions") if any(t.get("name") == "list_functions" for t in tools) else ""
+    except urllib.error.HTTPError as e:
+        return None, "Keynote's MCP server answered HTTP %s" % e.code
+    except (urllib.error.URLError, OSError) as e:
+        if "timed out" in str(e):
+            return None, ("no answer in %d s: Keynote is probably showing its \"allow Claude keynote-edit to connect\" "
+                          "prompt (Allow, then Touch ID or password)" % timeout)
+        return None, ("no MCP server at %s: Keynote Creator Studio isn't running, or Settings > General > "
+                      "\"Allow external assistants to connect to Keynote\" is off (%s)" % (mcp_url(), e))
+    except (RuntimeError, ValueError, KeyError) as e:
+        return None, "the MCP server answered with something unexpected: %s" % e
+    name = "%s-%s" % (inst["version"], inst["build"])
+    d = os.path.join(SNAPS, name); os.makedirs(d, exist_ok=True)
+    init = dict(c.init); instructions = init.pop("instructions", "") or ""
+    with open(os.path.join(d, "server.json"), "w") as f:
+        json.dump({"keynote": inst, "taken": today(), "initialize": init}, f, indent=2, sort_keys=True)
+    with open(os.path.join(d, "instructions.txt"), "w") as f: f.write(instructions)
+    with open(os.path.join(d, "tools.json"), "w") as f:
+        json.dump(sorted(tools, key=lambda t: t.get("name", "")), f, indent=2, sort_keys=True, ensure_ascii=False)
+    with open(os.path.join(d, "functions.d.ts"), "w") as f: f.write(functions)
+    return name, None
+
+# ---------- diff ----------
+
+def read(snap, name):
+    try:
+        with open(os.path.join(SNAPS, snap, name)) as f: return f.read()
+    except OSError:
+        return ""
+
+def parse_dts(text):
+    """functions: {'ns.name': signature}; types: {'Name': hash of its body}."""
+    funcs, types = {}, {}
+    ns = None; tname = None; tbody = []
+    def close():
+        nonlocal tname, tbody
+        if tname: types[tname] = hashlib.sha1("\n".join(tbody).encode()).hexdigest()
+        tname, tbody = None, []
+    for line in text.splitlines():
+        m = re.match(r"declare const (\w+): \{", line)
+        if m: close(); ns = m.group(1); continue
+        m = re.match(r"(?:export )?(?:declare )?(?:interface|type|class|enum) (\w+)", line)
+        if m: close(); ns = None; tname = m.group(1); tbody = [line]; continue
+        if ns:
+            m = re.match(r"\s+(\w+)\s*(<[^>]*>)?\(", line)
+            if m and not line.lstrip().startswith(("*", "/")): funcs["%s.%s" % (ns, m.group(1))] = line.strip()
+            elif re.match(r"\};?\s*$", line): ns = None
+        elif tname:
+            if not line.lstrip().startswith(("*", "/**", "//")): tbody.append(line.strip())   # ignore comment-only changes
+    close()
+    return funcs, types
+
+def diff(old, new):
+    """Markdown describing what changed between two snapshots, and whether anything did."""
+    out, changed = [], False
+    so, sn = (json.loads(read(x, "server.json") or "{}") for x in (old, new))
+    io, inn = so.get("initialize", {}), sn.get("initialize", {})
+    out.append("# Keynote MCP: %s -> %s\n" % (old, new))
+    for k in ("serverInfo", "protocolVersion", "capabilities"):
+        if io.get(k) != inn.get(k):
+            changed = True; out.append("- **%s** changed: `%s` -> `%s`" % (k, json.dumps(io.get(k)), json.dumps(inn.get(k))))
+    to = {t["name"]: t for t in json.loads(read(old, "tools.json") or "[]")}
+    tn = {t["name"]: t for t in json.loads(read(new, "tools.json") or "[]")}
+    added, removed = sorted(set(tn) - set(to)), sorted(set(to) - set(tn))
+    altered = sorted(k for k in set(to) & set(tn) if to[k] != tn[k])
+    if added or removed or altered: changed = True
+    out.append("\n## MCP tools (%d -> %d)\n" % (len(to), len(tn)))
+    for k in added: out.append("- NEW tool `%s`: %s" % (k, (tn[k].get("description") or "").strip().split("\n")[0][:300]))
+    for k in removed: out.append("- REMOVED tool `%s`" % k)
+    for k in altered:
+        what = [f for f in ("description", "inputSchema", "outputSchema", "annotations") if to[k].get(f) != tn[k].get(f)]
+        out.append("- changed tool `%s` (%s)" % (k, ", ".join(what) or "other fields"))
+    if not (added or removed or altered): out.append("- no change")
+    fo, tyo = parse_dts(read(old, "functions.d.ts")); fn, tyn = parse_dts(read(new, "functions.d.ts"))
+    fa, fr = sorted(set(fn) - set(fo)), sorted(set(fo) - set(fn))
+    fc = sorted(k for k in set(fo) & set(fn) if fo[k] != fn[k])
+    nso, nsn = {k.split(".")[0] for k in fo}, {k.split(".")[0] for k in fn}
+    out.append("\n## JavaScript functions (%d -> %d)\n" % (len(fo), len(fn)))
+    if nsn - nso: out.append("- NEW namespaces: %s" % ", ".join("`%s`" % x for x in sorted(nsn - nso)))
+    if nso - nsn: out.append("- REMOVED namespaces: %s" % ", ".join("`%s`" % x for x in sorted(nso - nsn)))
+    for k in fa: out.append("- NEW `%s`: `%s`" % (k, fn[k][:400]))
+    for k in fr: out.append("- REMOVED `%s`" % k)
+    for k in fc: out.append("- changed `%s`:\n  - was `%s`\n  - now `%s`" % (k, fo[k][:400], fn[k][:400]))
+    if fa or fr or fc: changed = True
+    else: out.append("- no change")
+    ta, tr = sorted(set(tyn) - set(tyo)), sorted(set(tyo) - set(tyn))
+    tc = sorted(k for k in set(tyo) & set(tyn) if tyo[k] != tyn[k])
+    out.append("\n## Types (%d -> %d)\n" % (len(tyo), len(tyn)))
+    if ta: out.append("- NEW: %s" % ", ".join("`%s`" % x for x in ta))
+    if tr: out.append("- REMOVED: %s" % ", ".join("`%s`" % x for x in tr))
+    if tc: out.append("- changed (fields or values): %s" % ", ".join("`%s`" % x for x in tc))
+    if ta or tr or tc: changed = True
+    else: out.append("- no change")
+    text_changed = read(old, "functions.d.ts") != read(new, "functions.d.ts")
+    if text_changed and not (fa or fr or fc or ta or tr or tc):
+        changed = True; out.append("\nThe function listing's text changed (comments or layout) though no signature did.")
+    if read(old, "instructions.txt") != read(new, "instructions.txt"):
+        changed = True; out.append("\n## Server instructions\n\n- the `initialize` instructions changed (see instructions.diff)")
+    return "\n".join(out) + "\n", changed
+
+def write_diffs(old, new):
+    md, changed = diff(old, new)
+    d = os.path.join(SNAPS, new)
+    with open(os.path.join(d, "diff.md"), "w") as f: f.write(md)
+    for name, out in (("functions.d.ts", "functions.diff"), ("instructions.txt", "instructions.diff")):
+        u = difflib.unified_diff(read(old, name).splitlines(), read(new, name).splitlines(),
+                                 "%s/%s" % (old, name), "%s/%s" % (new, name), lineterm="", n=3)
+        with open(os.path.join(d, out), "w") as f: f.write("\n".join(u) + "\n")
+    return md, changed
+
+# ---------- commands ----------
+
+def cmd_status(s=None):
+    s = s or load(); inst = installed()
+    print("installed: %s" % ("Keynote %(version)s (build %(build)s) at %(path)s" % inst if inst else "Keynote Creator Studio not found"))
+    st = s.get("store")
+    print("App Store: %s" % ("%s, released %s, looked up %s" % (st["version"], (st.get("released") or "?")[:10], st["checked"]) if st else "not looked up yet"))
+    b = s.get("baseline")
+    print("MCP baseline: %s" % ("Keynote %s (build %s), snapshot of %s" % (b["version"], b["build"], b["date"]) if b else "none"))
+    p = s.get("pending")
+    if p: print("pending: Keynote %s (build %s) seen %s, snapshot %s, %d attempt(s)" % (
+        p["version"], p["build"], p["since"], p.get("snapshot") or "not taken yet", p.get("attempts", 0)))
+    if s.get("reminded_for"): print("update reminder made for: %s" % s["reminded_for"])
+    print("rumor search: %s" % (s.get("rumors_checked") or "never"))
+
+def cmd_rumors_done():
+    s = load(); s["rumors_checked"] = today(); save(s)
+    print("recorded: rumor search done %s" % today())
+
+def cmd_baseline():
+    s = load(); inst = installed()
+    if not inst: sys.exit("keynote-watch: Keynote Creator Studio not found")
+    name, why = snapshot(inst, timeout=60)
+    if not name: sys.exit("keynote-watch: no snapshot: " + why)
+    s["baseline"] = {"version": inst["version"], "build": inst["build"], "snapshot": name, "date": today()}
+    s.pop("pending", None); save(s)
+    funcs, types = parse_dts(read(name, "functions.d.ts"))
+    print("baseline: Keynote %s (build %s): %d tools, %d functions, %d types -> %s" % (
+        inst["version"], inst["build"], len(json.loads(read(name, "tools.json") or "[]")), len(funcs), len(types), os.path.join(SNAPS, name)))
+
+def cmd_done(args):
+    if not args or args[0] not in ("significant", "minor", "none"):
+        sys.exit("usage: keynote-watch done significant|minor|none [--report PATH]")
+    s = load(); p = s.get("pending")
+    if not p or not p.get("snapshot"): sys.exit("keynote-watch: nothing pending with a snapshot")
+    entry = {"date": today(), "from": s.get("baseline", {}).get("snapshot"), "to": p["snapshot"], "outcome": args[0]}
+    if "--report" in args: entry["report"] = args[args.index("--report") + 1]
+    s.setdefault("history", []).append(entry)
+    s["baseline"] = {"version": p["version"], "build": p["build"], "snapshot": p["snapshot"], "date": today()}
+    s.pop("pending", None); save(s)
+    print("recorded: %s; the baseline is now Keynote %s (build %s)" % (args[0], p["version"], p["build"]))
+
+def cmd_diff():
+    s = load(); p = s.get("pending"); b = s.get("baseline")
+    if not (p and p.get("snapshot") and b): sys.exit("keynote-watch: nothing pending with a snapshot")
+    print(write_diffs(b["snapshot"], p["snapshot"])[0])
+
+def cmd_run(args):
+    flags = {"looked_up": False}
+    run_checks(args, flags)
+
+def finish(action, flags):
+    if rumors_due(load(), flags["looked_up"]): print("RUMORS: due")
+    print("ACTION: " + action)
+
+def run_checks(args, flags):
+    s = load(); inst = installed(); action = "none"
+    if not inst:
+        print("Keynote Creator Studio (%s) is not installed in /Applications." % BUNDLE); finish("none", flags); return
+    print("Installed: Keynote %(version)s (build %(build)s)" % inst)
+    base = s.get("baseline")
+    updated = bool(base) and base["build"] != inst["build"]
+    if not base: print("No MCP baseline yet: run `keynote-watch baseline` while Keynote is open.")
+
+    # App Store, once a week (and right after an update, for that version's release notes)
+    if "--store" in args or store_due(s) or (updated and (s.get("store") or {}).get("version") != inst["version"]):
+        try:
+            s["store"] = store_lookup(); save(s); flags["looked_up"] = True
+        except (urllib.error.URLError, OSError, ValueError, RuntimeError) as e:
+            print("App Store lookup failed (%s); will try again at the next run." % e)
+    st = s.get("store") or {}
+    if st:
+        newer = vkey(st["version"]) > vkey(inst["version"])
+        print("App Store: Keynote %s, released %s (looked up %s)%s" % (
+            st["version"], (st.get("released") or "?")[:10], st["checked"], "  <-- NEWER" if newer else ""))
+        if newer and s.get("reminded_for") != st["version"]:
+            if open_update_reminder():
+                print("An \"Update Keynote\" reminder is already open; not adding another.")
+                s["reminded_for"] = st["version"]; save(s)
+            else:
+                notes = ("Keynote %s is on the App Store (released %s); installed: %s. App Store > Updates. "
+                         "After the update Claude compares the new Keynote MCP with the keynote-edit skill's workarounds "
+                         "at the next daily check (scheduled task \"Keynote update watch\"; Run now does it at once)." % (st["version"], (st.get("released") or "?")[:10], inst["version"]))
+                code, out = rem("add", "Update Keynote to %s" % st["version"], "--due", today(), "--notes", notes)
+                print(("REMINDER " + out) if code == 0 else ("REMINDER FAILED: " + out))
+                if code == 0: s["reminded_for"] = st["version"]; save(s)
+        elif not newer and s.get("reminded_for"):
+            if open_update_reminder():
+                code, out = rem("done", "Update Keynote to %s" % s["reminded_for"])
+                print("Keynote is up to date; " + (out if code == 0 else "couldn't complete the old reminder: " + out))
+            s.pop("reminded_for", None); save(s)
+
+    # Updated since the baseline?
+    if updated:
+        p = s.get("pending")
+        if not p or p["build"] != inst["build"]:
+            p = {"version": inst["version"], "build": inst["build"], "since": today(), "attempts": 0, "snapshot": None}
+        print("UPDATED: Keynote %s (build %s) -> %s (build %s)" % (base["version"], base["build"], inst["version"], inst["build"]))
+        if not p.get("snapshot"):
+            p["attempts"] = p.get("attempts", 0) + 1
+            name, why = snapshot(inst)
+            if name: p["snapshot"] = name
+            else:
+                s["pending"] = p; save(s)
+                print("MCP not checked yet (attempt %d, pending since %s): %s" % (p["attempts"], p["since"], why))
+                finish("pending", flags); return
+        s["pending"] = p; save(s)
+        md, changed = write_diffs(base["snapshot"], p["snapshot"])
+        notes = st.get("notes", "") if st.get("version") == inst["version"] else ""
+        mention = sorted({m.group(0).lower() for m in MCP_WORDS.finditer(notes)})
+        d = os.path.join(SNAPS, p["snapshot"])
+        if changed or mention:
+            print(md)
+            if mention: print("Release notes for %s mention: %s" % (inst["version"], ", ".join(mention)))
+            if notes: print("\nRelease notes:\n" + notes + "\n")
+            print("Old snapshot: %s\nNew snapshot: %s (diff.md, functions.diff, instructions.diff)" % (os.path.join(SNAPS, base["snapshot"]), d))
+            action = "analyse"
+        else:
+            print("The MCP is identical (server info, tools, function listing, instructions) and the release notes "
+                  "don't mention it. Baseline moved to the new build.")
+            s.setdefault("history", []).append({"date": today(), "from": base["snapshot"], "to": p["snapshot"], "outcome": "identical"})
+            s["baseline"] = {"version": p["version"], "build": p["build"], "snapshot": p["snapshot"], "date": today()}
+            s.pop("pending", None); save(s)
+    finish(action, flags)
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help", "help"): print(__doc__.strip()); return
+    cmd, rest = a[0], a[1:]
+    if cmd == "run": cmd_run(rest)
+    elif cmd == "status": cmd_status()
+    elif cmd == "baseline": cmd_baseline()
+    elif cmd == "done": cmd_done(rest)
+    elif cmd == "diff": cmd_diff()
+    elif cmd == "rumors-done": cmd_rumors_done()
+    else: sys.exit("keynote-watch: unknown command %r (try --help)" % cmd)
+
+if __name__ == "__main__":
+    main()

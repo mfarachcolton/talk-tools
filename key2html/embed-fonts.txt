@@ -1,0 +1,6 @@
+# Font families that key2html may embed in a talk, one per line.
+# List only fonts whose licence allows redistribution (for example the SIL Open Font License).
+# Helvetica Neue is handled separately (a metric-compatible stand-in is embedded). Any other font is only named in the talk.
+Lemma Hand
+Caveat Lemma
+Kalam Lemma

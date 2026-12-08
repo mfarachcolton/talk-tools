@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""km: talk to Keynote Creator Studio's own MCP server (Keynote 16 and later).
+
+  km windows                         open decks (name, windowId, frontmost)
+  km js [-d DOC] [--raw] 'CODE'      run JavaScript in Keynote; also: -f FILE, or code on stdin
+  km see [-d DOC] N [N...]           compact list of the objects on slide(s) N
+  km view [-d DOC]                   the slide on screen and the objects selected on it
+  km render [-d DOC] OUTDIR N [N...] PNG of slide(s) N -> OUTDIR/slide-NNN.png
+  km api [PATTERN]                   the function listing (cached), or the lines matching PATTERN
+  km status                          is the server answering?
+
+DOC is the start (or any part) of a deck's name; without -d the frontmost deck is used.
+Unless --raw is given, the helper object H (prelude.js beside this file) is defined before CODE.
+CODE is a whole program: use await, and `return` the value you want printed (JSON).
+The server address is $KEYNOTE_MCP_URL, or the first line of ~/.claude/keynote-edit/mcp-url,
+or http://127.0.0.1:8866/mcp. Errors go to stderr with exit status 1.
+Keynote asks the user to allow each client once (Allow, then Touch ID or password; this client is
+named "Claude keynote-edit") and remembers the answer for 24 hours. Until they answer, a call
+waits, up to $KM_TIMEOUT seconds (default 60). Never try to get around that prompt.
+"""
+import base64, json, os, re, sys, urllib.request, urllib.error
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+STATE = os.path.expanduser("~/.claude/keynote-edit")
+
+def url():
+    u = os.environ.get("KEYNOTE_MCP_URL")
+    if u: return u
+    try:
+        with open(os.path.join(STATE, "mcp-url")) as f:
+            u = f.readline().strip()
+            if u: return u
+    except OSError:
+        pass
+    return "http://127.0.0.1:8866/mcp"
+
+class Client:
+    def __init__(self):
+        self.sid = None; self.n = 0; self.url = url()
+        r = self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                    "clientInfo": {"name": "Claude keynote-edit", "version": "1"}})
+        self.server = r.get("result", {}).get("serverInfo", {})
+        self.rpc("notifications/initialized", None, notify=True)
+    def rpc(self, method, params, notify=False, timeout=None):
+        self.n += 1
+        body = {"jsonrpc": "2.0", "method": method}
+        if params is not None: body["params"] = params
+        if not notify: body["id"] = self.n
+        req = urllib.request.Request(self.url, data=json.dumps(body).encode(), headers={
+            "Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+        if self.sid: req.add_header("Mcp-Session-Id", self.sid)
+        with urllib.request.urlopen(req, timeout=timeout or float(os.environ.get("KM_TIMEOUT", "60"))) as resp:
+            if not self.sid: self.sid = resp.headers.get("Mcp-Session-Id")
+            raw = resp.read().decode()
+        if notify or not raw.strip(): return {}
+        if raw.lstrip().startswith(("event:", "data:")):
+            raw = "\n".join(l[5:].strip() for l in raw.splitlines() if l.startswith("data:"))
+        return json.loads(raw)
+    def tool(self, name, args=None):
+        r = self.rpc("tools/call", {"name": name, "arguments": args or {}})
+        if "error" in r: raise RuntimeError(json.dumps(r["error"]))
+        res = r.get("result", {})
+        texts = [c["text"] for c in res.get("content", []) if c.get("type") == "text" and c.get("text")]
+        images = [base64.b64decode(c["data"]) for c in res.get("content", []) if c.get("type") == "image"]
+        if res.get("isError"): raise RuntimeError("\n".join(texts) or "error")
+        return "\n".join(texts), images
+
+def die(msg):
+    sys.stderr.write(str(msg).rstrip() + "\n"); sys.exit(1)
+
+def connect():
+    try:
+        return Client()
+    except (urllib.error.URLError, OSError) as e:
+        if "timed out" in str(e):
+            die("km: Keynote's MCP server did not answer in time. Keynote Creator Studio is probably asking the user\n"
+                "to allow \"Claude keynote-edit\" to connect: they click Allow there (Touch ID or password).\n"
+                "It asks once per client and remembers for 24 hours. Ask the user; do not work around it.")
+        die(f"km: no answer from Keynote's MCP server at {url()} ({e}).\n"
+            "Keynote Creator Studio must be running with Settings > General > "
+            "\"Allow external assistants to connect to Keynote\" on (Copy URL shows the address).")
+
+def windows(c):
+    t, _ = c.tool("list_windows")
+    try: return json.loads(t)
+    except ValueError: return []
+
+def window_id(c, doc):
+    ws = windows(c)
+    if not ws: die("km: no deck is open in Keynote Creator Studio")
+    if doc:
+        m = [w for w in ws if w["documentName"].startswith(doc)] or [w for w in ws if doc.lower() in w["documentName"].lower()]
+        if not m: die("km: no open deck matches %r; open: %s" % (doc, ", ".join(w["documentName"] for w in ws)))
+        return m[0]["windowId"]
+    if len(ws) == 1: return ws[0]["windowId"]
+    f = [w for w in ws if w.get("isFrontmost")]
+    return (f or ws)[0]["windowId"]
+
+def prelude():
+    with open(os.path.join(HERE, "prelude.js")) as f: return f.read()
+
+def run_js(c, wid, code, raw=False):
+    if not raw: code = prelude() + "\n" + code
+    return c.tool("execute_javascript", {"code": code, "windowId": wid})
+
+def print_obj(o):
+    if o.get("x") is None: geo = "%-32s" % "(where the layout puts it)"
+    else: geo = "%7.1f %7.1f %7.1f x %-6.1f" % tuple((o.get(k) or 0) for k in ("x", "y", "w", "h"))
+    extra = "".join([" rot=%g" % o["angle"] if o.get("angle") else "", " op=%.2f" % o["opacity"] if o.get("opacity") not in (None, 1) else ""])
+    txt = "" if o.get("text") is None else " " + json.dumps(o["text"][:70], ensure_ascii=False)
+    kind = o["kind"] + ("/" + o["ph"] if o.get("ph") else "")
+    print("  %2d %-17s %s%s%s" % (o["i"], kind, geo, extra, txt))
+
+def pop_doc(args):
+    doc = None
+    if "-d" in args:
+        i = args.index("-d"); doc = args[i + 1]; del args[i:i + 2]
+    return doc
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(__doc__.strip()); return
+    cmd = args.pop(0)
+    if cmd == "api":
+        cache = os.path.join(STATE, "cache"); os.makedirs(cache, exist_ok=True)
+        c = connect(); p = os.path.join(cache, "keynote-mcp-api-%s.d.ts" % c.server.get("version", "x"))
+        if not os.path.exists(p) or os.environ.get("KM_REFRESH"):
+            t, _ = c.tool("list_functions")
+            with open(p, "w") as f: f.write(t)
+        if not args: print(p); return
+        rx = re.compile(args[0], re.I)
+        for i, line in enumerate(open(p), 1):
+            if rx.search(line): print("%d: %s" % (i, line.rstrip()[:700]))
+        return
+    c = connect()
+    try:
+        if cmd == "status":
+            ws = windows(c)
+            print("ok: %s %s at %s; %d deck(s) open" % (c.server.get("name"), c.server.get("version"), c.url, len(ws)))
+        elif cmd == "windows":
+            for w in windows(c):
+                print("%s%s\t%s" % ("* " if w.get("isFrontmost") else "  ", w["documentName"], w["windowId"]))
+        elif cmd == "js":
+            doc = pop_doc(args); raw = "--raw" in args
+            if raw: args.remove("--raw")
+            if args and args[0] == "-f": code = open(args[1]).read()
+            elif args: code = args[0]
+            else: code = sys.stdin.read()
+            t, imgs = run_js(c, window_id(c, doc), code, raw)
+            if t: print(t)
+            for i, b in enumerate(imgs):
+                p = os.path.join(os.environ.get("TMPDIR", "/tmp"), "km-image-%d-%d.png" % (os.getpid(), i))
+                with open(p, "wb") as f: f.write(b)
+                print("image: " + p)
+        elif cmd == "see":
+            doc = pop_doc(args); wid = window_id(c, doc)
+            t, _ = run_js(c, wid, "const out={}; for (const n of %s) out[n]=await H.objs(n); return out;" % json.dumps([int(a) for a in args]))
+            for n, objs in json.loads(t).items():
+                print("slide %s" % n)
+                for o in objs: print_obj(o)
+        elif cmd == "view":
+            doc = pop_doc(args); wid = window_id(c, doc)
+            t, _ = c.tool("get_current_view", {"windowId": wid})
+            try:
+                items = json.loads(t[t.index("["):])
+            except ValueError:
+                print(t); return
+            num = None
+            for it in items:
+                if it.get("kind") == "slide":
+                    try: num = json.loads(it.get("summary") or "{}").get("number")
+                    except ValueError: pass
+            sel = [it["id"].split(":")[-1] for it in items if it.get("kind") != "slide" and it.get("screenState", {}).get("isSelected")]
+            print("slide %s; %d object(s) selected" % (num if num is not None else "(skipped or unknown)", len(sel)))
+            if sel and num is not None:
+                t, _ = run_js(c, wid, "return await H.objs(%d);" % num)
+                for o in json.loads(t):
+                    if o["id"]["objectUUID"] in sel: print_obj(o)
+        elif cmd == "render":
+            doc = pop_doc(args); out = args.pop(0); os.makedirs(out, exist_ok=True)
+            wid = window_id(c, doc); nums = [int(a) for a in args]
+            for k in range(0, len(nums), 4):                      # the server returns at most 4 images per call
+                part = nums[k:k + 4]
+                code = "const ims=[]; for (const n of %s) ims.push(await slides.getSlideImage((await H.slide(n)).id)); return blob.view(...ims);" % json.dumps(part)
+                _, imgs = run_js(c, wid, code)
+                if len(imgs) != len(part): die("km: asked for %d image(s), got %d" % (len(part), len(imgs)))
+                for n, b in zip(part, imgs):
+                    p = os.path.join(out, "slide-%03d.png" % n)
+                    with open(p, "wb") as f: f.write(b)
+                    print(p)
+        else:
+            die("km: unknown command %r (km --help)" % cmd)
+    except RuntimeError as e:
+        die(e)
+
+if __name__ == "__main__":
+    main()

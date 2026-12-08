@@ -1,0 +1,7 @@
+pillow
+numpy
+fonttools
+brotli
+playwright
+python-pptx
+lxml

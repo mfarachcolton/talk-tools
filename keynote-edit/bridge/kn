@@ -1,0 +1,58 @@
+#!/bin/bash
+# kn — run Keynote automation through the persistent bridge (kn-bridge.js).
+#
+#   kn js 'doc().slides.length'            JavaScript (JXA); K, doc(), SE, as() predefined
+#   kn as 'tell application "Keynote" to count slides of front document'
+#   kn js -f edit.js     |  kn as -f edit.applescript  |  kn js <<'EOF' ... EOF
+#   kn start | stop | restart | status
+#
+# Prints the result (stdout) or the error (stderr, exit 1). KN_TIME=1 adds the
+# server-side time to stderr. KN_TIMEOUT (seconds, default 120) bounds a request;
+# on timeout the bridge is restarted. The bridge starts itself on first use.
+# Talks to Keynote Creator Studio (Keynote 16); KEYNOTE_ID=com.apple.iWork.Keynote selects Keynote 14.5.
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+export KEYNOTE_ID="${KEYNOTE_ID:-com.apple.Keynote}"   # com.apple.iWork.Keynote = the old Keynote 14.5
+RUN="$HOME/.claude/keynote-edit/bridge-$KEYNOTE_ID"
+IN="$RUN/in"; OUT="$RUN/out"; PIDF="$RUN/pid"; LOCK="$RUN/lock"
+TIMEOUT="${KN_TIMEOUT:-120}"
+
+alive() { [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; }
+start() {
+  alive && return 0
+  mkdir -p "$RUN"; rm -f "$IN" "$OUT"; mkfifo "$IN" "$OUT"
+  KN_BRIDGE_DIR="$RUN" nohup /usr/bin/osascript -l JavaScript "$HERE/kn-bridge.js" >>"$RUN/log" 2>&1 </dev/null &
+  echo $! >"$PIDF"; disown 2>/dev/null || true
+}
+stop() { if alive; then kill "$(cat "$PIDF")" 2>/dev/null; fi; rm -f "$PIDF"; rmdir "$LOCK" 2>/dev/null; true; }
+
+cmd="${1:-}"; [ $# -gt 0 ] && shift
+case "$cmd" in
+  start) start; echo "bridge running (pid $(cat "$PIDF"))"; exit 0;;
+  stop) stop; echo "bridge stopped"; exit 0;;
+  restart) stop; start; echo "bridge running (pid $(cat "$PIDF"))"; exit 0;;
+  status) if alive; then echo "running (pid $(cat "$PIDF"))"; else echo "not running"; fi; exit 0;;
+  js|as) ;;
+  *) sed -n '2,12p' "$0" >&2; exit 2;;
+esac
+
+if [ "${1:-}" = "-f" ]; then code="$(cat "$2")"
+elif [ $# -gt 0 ]; then code="$1"
+else code="$(cat)"; fi
+
+start
+# One request at a time.
+for _ in $(seq 1 1200); do mkdir "$LOCK" 2>/dev/null && break; sleep 0.05; done
+trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+
+b64="$(printf '%s' "$code" | base64 | tr -d '\n')"
+printf '%s %s\n' "$cmd" "$b64" >"$IN"
+exec 3<>"$OUT"                       # read-write open: never blocks, so read -t can time out
+if ! IFS=' ' read -t "$TIMEOUT" -r status ms payload <&3; then
+  exec 3<&-; echo "kn: no answer in ${TIMEOUT}s (Keynote busy or showing a dialog?); bridge restarted" >&2
+  stop; start; exit 1
+fi
+exec 3<&-
+text="$(printf '%s' "$payload" | base64 -D 2>/dev/null)"
+[ "${KN_TIME:-}" = 1 ] && echo "[${ms} ms]" >&2
+if [ "$status" = ok ]; then printf '%s\n' "$text"; else printf '%s\n' "$text" >&2; exit 1; fi
